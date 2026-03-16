@@ -3,7 +3,7 @@ defmodule Ecto.RepoTest do
 
   import Ecto.Query
   import Ecto, only: [put_meta: 2]
-  require Ecto.TestRepo, as: TestRepo
+  alias Ecto.TestRepo
 
   defmodule MyParent do
     use Ecto.Schema
@@ -182,7 +182,7 @@ defmodule Ecto.RepoTest do
   end
 
   defmodule MySchemaOneField do
-     use Ecto.Schema
+    use Ecto.Schema
 
     @primary_key false
     schema "my_schema" do
@@ -350,6 +350,14 @@ defmodule Ecto.RepoTest do
       TestRepo.reload(struct_with_custom_source)
       assert_received {:all, %{from: %{source: {"custom_schema", MySchema}}}}
     end
+
+    test "returns empty list when given empty list" do
+      assert TestRepo.reload([]) == []
+    end
+
+    test "reload! returns empty list when given empty list" do
+      assert TestRepo.reload!([]) == []
+    end
   end
 
   defmodule DefaultOptionRepo do
@@ -383,13 +391,6 @@ defmodule Ecto.RepoTest do
       assert_received {:all, query}
       assert query.from.source == {"my_parent", Ecto.RepoTest.MyParent}
       assert query.prefix == "fallback_schema"
-    end
-
-    test "raises if options aren't a keyword list" do
-      assert_raise FunctionClauseError, fn ->
-        {:ok, _pid} = DefaultOptionRepo.start_link(url: "ecto://user:pass@local/hello")
-        DefaultOptionRepo.all(MySchema, [1])
-      end
     end
   end
 
@@ -535,12 +536,12 @@ defmodule Ecto.RepoTest do
                "#Ecto.Query<from m0 in Ecto.RepoTest.MySchema, limit: 1, select: 1>"
     end
 
-    test "removes order by from query without distinct/limit/offset" do
+    test "keeps order by from query" do
       from(MySchema, order_by: :id) |> TestRepo.exists?()
       assert_received {:all, query}
 
       assert inspect(query) ==
-               "#Ecto.Query<from m0 in Ecto.RepoTest.MySchema, limit: 1, select: 1>"
+               "#Ecto.Query<from m0 in Ecto.RepoTest.MySchema, order_by: [asc: m0.id], limit: 1, select: 1>"
     end
 
     test "overrides any select" do
@@ -1927,12 +1928,24 @@ defmodule Ecto.RepoTest do
       assert_received {:insert, %{source: "my_schema", on_conflict: {^fields, [], []}}}
     end
 
-    test "includes conflict target in the field list given to :replace_all_except" do
+    test "does not pass conflict target to :replace_all_except" do
       fields = [:map, :z, :yyy, :x]
 
       TestRepo.insert(%MySchema{id: 1},
         on_conflict: {:replace_all_except, [:array]},
         conflict_target: [:id]
+      )
+
+      assert_received {:insert, %{source: "my_schema", on_conflict: {^fields, [], [:id]}}}
+    end
+
+    test "passes conflict target to :replace_all_except when replace_changed is false" do
+      fields = [:map, :z, :yyy, :x, :id]
+
+      TestRepo.insert(%MySchema{id: 1},
+        on_conflict: {:replace_all_except, [:array]},
+        conflict_target: [:id],
+        replace_changed: false
       )
 
       assert_received {:insert, %{source: "my_schema", on_conflict: {^fields, [], [:id]}}}
@@ -1952,6 +1965,12 @@ defmodule Ecto.RepoTest do
     test "excludes conflict target from :replace_all" do
       fields = [:map, :array, :z, :yyy, :x]
       TestRepo.insert(%MySchema{id: 1}, on_conflict: :replace_all, conflict_target: [:id])
+      assert_received {:insert, %{source: "my_schema", on_conflict: {^fields, [], [:id]}}}
+    end
+
+    test "includes conflict target in :replace_all when replace_changed is false" do
+      fields = [:map, :array, :z, :yyy, :x, :id]
+      TestRepo.insert(%MySchema{id: 1}, on_conflict: :replace_all, conflict_target: [:id], replace_changed: false)
       assert_received {:insert, %{source: "my_schema", on_conflict: {^fields, [], [:id]}}}
     end
 
@@ -2148,8 +2167,8 @@ defmodule Ecto.RepoTest do
   end
 
   describe "dynamic repo" do
-    setup do
-      {:ok, pid} = TestRepo.start_link(name: nil)
+    setup config do
+      {:ok, pid} = TestRepo.start_link(name: config.test)
       TestRepo = TestRepo.put_dynamic_repo(pid)
       :ok
     end
@@ -2174,7 +2193,15 @@ defmodule Ecto.RepoTest do
       assert Process.get(:ecto_prepared)
     end
 
-    test "keeps the proper repo in  multi" do
+    test "keeps the proper repo in transact rollback", config do
+      assert TestRepo.transact(fn -> {:error, :oops} end) == {:error, :oops}
+
+      # Also check it works with named repos
+      TestRepo.put_dynamic_repo(config.test)
+      assert TestRepo.transact(fn -> {:error, :oops} end) == {:error, :oops}
+    end
+
+    test "keeps the proper repo in multi" do
       fun = fn repo, _changes -> {:ok, repo} end
       multi = Ecto.Multi.new() |> Ecto.Multi.run(:run, fun)
       assert {:ok, changes} = TestRepo.transaction(multi)

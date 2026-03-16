@@ -1,5 +1,55 @@
 # Changelog for v3.x
 
+## v3.14.0-dev
+
+### Enhancements
+
+  * [Ecto.Changeset] Consider empty lists as empty values by default
+  * [Ecto.Query] Allow from and joins with `{fragment, Schema}` source
+  * [Ecto.Type] Add `Ecto.Type.trim/2`
+
+### Bug fixes
+
+  * [Ecto.Repo] Preload custom queries with `order_by` now take precedence over `:preload_order`. The `:preload_order` option is now only applied when no custom query with ordering is provided.
+
+### Deprecations
+
+  * [Ecto.Changeset] `:empty_values` is deprecated in favor of `:trim_values`
+
+## v3.13.5 (2025-11-09)
+
+### Enhancements
+
+  * [Ecto.Query] Support selecting a subset of a subquery as a struct
+
+## v3.13.4 (2025-10-24)
+
+### Bug fixes
+
+  * [Ecto.Changeset] Ensure empty binaries are trimmed
+  * [Ecto.Repo] Ensure rollback applies to dynamic repos
+  * [Ecto.Type] Properly format `:in` composite types
+
+## v3.13.3 (2025-09-19)
+
+### Enhancements
+
+  * [Ecto.Query] Accept a list of things to exclude in `exclude`
+
+### Bug fixes
+
+  * [Ecto.Query] Allow 2-arity functions as preload function in query
+  * [Ecto.Query] Remove soft deprecated literal warning
+  * [Ecto.Schema] Do not consider space and newlines as empty for binary types
+
+## v3.13.2 (2025-06-24)
+
+### Bug fixes
+
+  * [Ecto.Query] Fix regression which made queries with multiple joins expensive to compile
+  * [Ecto.Repo] Fix detection of missing primary key on associations with only nil entries
+  * [Ecto.Query] Fix macro expansion in `over` clause's `order_by`
+
 ## v3.13.1 (2025-06-19)
 
 ### Bug fixes

@@ -143,6 +143,15 @@ defmodule Ecto.Query.PlannerTest do
     end
   end
 
+  defmodule Barebone do
+    use Ecto.Schema
+
+    @primary_key false
+    schema "barebone" do
+      field :num, :integer
+    end
+  end
+
   defp plan(query, operation \\ :all) do
     {query, params, key} = Planner.plan(query, operation, Ecto.TestAdapter)
     {cast_params, dump_params} = Enum.unzip(params)
@@ -500,16 +509,16 @@ defmodule Ecto.Query.PlannerTest do
             {"comments", _, _}, {"comments", _, _}} = query.sources
 
     assert Macro.to_string(join1.on.expr) =~
-              ~r"&1.post_id\(\) == &0.id\(\) and not[\s\(]is_nil\(&1.text\(\)\)\)?"
+             ~r"&1.post_id\(\) == &0.id\(\) and not[\s\(]is_nil\(&1.text\(\)\)\)?"
 
     assert Macro.to_string(join2.on.expr) == "&2.id() == &1.post_id()"
     assert Macro.to_string(join3.on.expr) == "&3.comment_id() == &1.id()"
 
     assert Macro.to_string(join4.on.expr) ==
-              "&4.id() == &3.special_comment_id() and is_nil(&4.text())"
+             "&4.id() == &3.special_comment_id() and is_nil(&4.text())"
 
     assert Macro.to_string(join5.on.expr) ==
-              "&5.id() == &3.special_long_comment_id() and\n  fragment({:raw, \"LEN(\"}, {:expr, &5.text()}, {:raw, \") > 100\"})"
+             "&5.id() == &3.special_long_comment_id() and\n  fragment({:raw, \"LEN(\"}, {:expr, &5.text()}, {:raw, \") > 100\"})"
   end
 
   test "plan: raises on invalid binding index in join" do
@@ -937,6 +946,46 @@ defmodule Ecto.Query.PlannerTest do
                    ]
                  ]}}
              ]
+  end
+
+  test "plan: tuple source with fragment" do
+    query =
+      from f1 in {fragment("? as num", ^0), Barebone},
+        join: f2 in {fragment("? as visits", ^0), Post},
+        on: f1.num == f2.visits,
+        select: {f1, f2}
+
+    {query, cast_params, dump_params, cache_key} = plan(query)
+
+    assert {from_source, join_source} = query.sources
+    assert {{:fragment, [], _}, Barebone, nil} = from_source
+    assert {{:fragment, [], _}, Post, nil} = join_source
+    assert cast_params == [0, 0]
+    assert dump_params == [0, 0]
+
+    assert [
+             :all,
+             {:join, [{:inner, {{:fragment, _, _}, Post, _, _}, {:==, _, _}, []}]},
+             {:from, {{:fragment, _, _}, Barebone, _, _}, []},
+             {:select, {:{}, [], [{:&, [], [0]}, {:&, [], [1]}]}}
+           ] = cache_key
+  end
+
+  test "plan: tuple source with fragment and take" do
+    {query, cast_params, dump_params, cache_key} =
+      plan(from f in {fragment("? as text", ^"hi"), Post}, select: struct(f, [:text]))
+
+    assert query.select.take == %{0 => {:struct, [:text]}}
+    assert {{{:fragment, [], _}, Post, nil}} = query.sources
+    assert cast_params == ["hi"]
+    assert dump_params == ["hi"]
+
+    assert [
+             :all,
+             {:take, %{0 => {:struct, [:text]}}},
+             {:from, {{:fragment, _, _}, Post, _, _}, []},
+             {:select, {:&, [], [0]}}
+           ] = cache_key
   end
 
   describe "plan: CTEs" do
@@ -1395,7 +1444,9 @@ defmodule Ecto.Query.PlannerTest do
 
     child = from(c in Comment, select: %{map: field(parent_as(^as), "posted")})
     query = from(Post, as: :posts, join: c in subquery(child), on: true) |> normalize()
-    assert Macro.to_string(hd(query.joins).source.query.select.expr) == "%{map: parent_as(:posts) . \"posted\"()}"
+
+    assert Macro.to_string(hd(query.joins).source.query.select.expr) ==
+             "%{map: parent_as(:posts) . \"posted\"()}"
 
     child = from(c in Comment, where: parent_as(^as).visits == ^"123")
 
@@ -1422,7 +1473,9 @@ defmodule Ecto.Query.PlannerTest do
     {query, cast_params, _, _} =
       from(Post, as: :posts, join: c in subquery(child), on: true) |> normalize_with_params()
 
-    assert Macro.to_string(hd(hd(query.joins).source.query.wheres).expr) == "parent_as(:posts) . \"visits\"() == ^0"
+    assert Macro.to_string(hd(hd(query.joins).source.query.wheres).expr) ==
+             "parent_as(:posts) . \"visits\"() == ^0"
+
     assert cast_params == ["123"]
   end
 
@@ -1725,8 +1778,9 @@ defmodule Ecto.Query.PlannerTest do
     assert_raise Ecto.Query.CompileError,
                  ~s(expected `path` to be a list in json_extract_path/2, got: `"id"`),
                  fn ->
-                   query = from(p in Post, select: json_extract_path(p.metas, ^"id"))
-                   normalize(query)
+                   from(p in Post,
+                     select: json_extract_path(p.metas, ^Process.get(:unused, "id"))
+                   )
                  end
   end
 
@@ -1865,9 +1919,48 @@ defmodule Ecto.Query.PlannerTest do
     assert dump_params == [1, 2, 3, 4, 5]
 
     {:in, _, [_, {:fragment, _, parts}]} = hd(query.wheres).expr
-    assert [_, _, _, {:expr, {:splice, _, [{:^, _, [start_ix, length]}]}}, _, _, _] = parts
-    assert start_ix == 1
-    assert length == 3
+
+    assert [
+             _,
+             {:expr, {:^, _, [0]}},
+             _,
+             {:expr, {:^, _, [1]}},
+             _,
+             {:expr, {:^, _, [2]}},
+             _,
+             {:expr, {:^, _, [3]}},
+             _,
+             {:expr, {:^, _, [4]}},
+             _
+           ] = parts
+  end
+
+  test "normalize: fragment with nested splicing" do
+    list = [3, 4]
+
+    {query, cast_params, dump_params, _} =
+      from(c in Comment)
+      |> where([c], c.id in fragment("(?, ?, ?)", ^1, splice([2, splice(^list)]), ^5))
+      |> normalize_with_params()
+
+    assert cast_params == [1, 3, 4, 5]
+    assert dump_params == [1, 3, 4, 5]
+
+    {:in, _, [_, {:fragment, _, parts}]} = hd(query.wheres).expr
+
+    assert [
+             _,
+             {:expr, {:^, _, [0]}},
+             _,
+             {:expr, 2},
+             _,
+             {:expr, {:^, _, [1]}},
+             _,
+             {:expr, {:^, _, [2]}},
+             _,
+             {:expr, {:^, _, [3]}},
+             _
+           ] = parts
   end
 
   test "normalize: from values list" do
@@ -1879,7 +1972,11 @@ defmodule Ecto.Query.PlannerTest do
     start_param_ix = 0
     native_types = %{bid: :uuid, num: :integer}
     types_kw = Enum.map(types, fn {field, _} -> {field, native_types[field]} end)
-    field_ast = Enum.map(types, fn {field, _} -> {{:., [writable: :always], [{:&, [], [0]}, field]}, [], []} end)
+
+    field_ast =
+      Enum.map(types, fn {field, _} ->
+        {{:., [writable: :always], [{:&, [], [0]}, field]}, [], []}
+      end)
 
     assert q.from.source == {:values, [], [types_kw, start_param_ix, length(values)]}
     assert q.select.fields == field_ast
@@ -1897,7 +1994,12 @@ defmodule Ecto.Query.PlannerTest do
     start_param_ix = 1
     native_types = %{bid: :uuid, num: :integer}
     types_kw = Enum.map(types, fn {field, _} -> {field, native_types[field]} end)
-    field_ast = Enum.map(types, fn {field, _} -> {{:., [writable: :always], [{:&, [], [1]}, field]}, [], []} end)
+
+    field_ast =
+      Enum.map(types, fn {field, _} ->
+        {{:., [writable: :always], [{:&, [], [1]}, field]}, [], []}
+      end)
+
     [join] = q.joins
 
     assert join.source == {:values, [], [types_kw, start_param_ix, length(values)]}
@@ -2572,6 +2674,38 @@ defmodule Ecto.Query.PlannerTest do
     end
   end
 
+  test "normalize: tuple source with fragment" do
+    query =
+      from f1 in {fragment("? as num", ^0), Barebone},
+        join: f2 in {fragment("? as num", ^0), Barebone},
+        on: f1.num == f2.num,
+        select: {f1, f2}
+
+    {query, _, _, select} = normalize_with_params(query)
+
+    %{from: {_, {:source, {{:fragment, _, _}, Barebone}, nil, from_types}}} = select
+    assert from_types == [num: :integer]
+    assert {{:fragment, _, _}, Barebone} = query.from.source
+    assert [%{source: {{:fragment, _, _}, Barebone}}] = query.joins
+
+    assert query.select.fields == [
+             {{:., [writable: :always], [{:&, [], [0]}, :num]}, [], []},
+             {{:., [writable: :always], [{:&, [], [1]}, :num]}, [], []}
+           ]
+  end
+
+  test "normalize: tuple source with fragment and take" do
+    {query, _, _, select} =
+      normalize_with_params(
+        from f in {fragment("? as text", ^"hi"), Post}, select: struct(f, [:text])
+      )
+
+    %{from: {_, {:source, {{:fragment, _, _}, Post}, nil, types}}} = select
+    assert types == [text: :string]
+    assert {{:fragment, _, _}, Post} = query.from.source
+    assert query.select.fields == [{{:., [writable: :always], [{:&, [], [0]}, :text]}, [], []}]
+  end
+
   describe "normalize: subqueries in boolean expressions" do
     test "replaces {:subquery, index} with an Ecto.SubQuery struct" do
       subquery = from(p in Post, select: p.visits)
@@ -2746,6 +2880,31 @@ defmodule Ecto.Query.PlannerTest do
         cte_query = from(s in "schema", select: %{x1: selected_as(s.x, :integer), integer: s.x})
         Comment |> with_cte("schema_cte", as: ^cte_query) |> normalize()
       end
+    end
+  end
+
+  describe "query: query_cache option" do
+    setup do
+      cache = Planner.new_query_cache(__MODULE__)
+      {:ok, cache: cache}
+    end
+
+    test "uses cache if true", %{cache: cache} do
+      query = from(p in Post, where: p.title == ^"hello")
+
+      {_meta, {:cache, _update, _prepared}, _cast, _dump} =
+        Planner.query(query, :all, cache, Ecto.CachingTestAdapter, 0, true)
+
+      assert :ets.info(cache, :size) == 1
+    end
+
+    test "bypasses cache if false", %{cache: cache} do
+      query = from(p in Post, where: p.title == ^"hello")
+
+      {_meta1, {:nocache, _prepared}, _cast1, _dump1} =
+        Planner.query(query, :all, cache, Ecto.CachingTestAdapter, 0, false)
+
+      assert :ets.info(cache, :size) == 0
     end
   end
 end

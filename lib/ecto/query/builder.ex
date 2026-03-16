@@ -204,7 +204,7 @@ defmodule Ecto.Query.Builder do
     {{:{}, [], [:fragment, [], [expr]]}, params_acc}
   end
 
-  def escape({:fragment, _, [query | frags]}, _type, params_acc, vars, env) do
+  def escape({:fragment, _, [query | frags]}, _type, {params, acc}, vars, env) do
     pieces = expand_and_split_fragment(query, env)
 
     if length(pieces) != length(frags) + 1 do
@@ -214,8 +214,17 @@ defmodule Ecto.Query.Builder do
       )
     end
 
-    {frags, params_acc} = Enum.map_reduce(frags, params_acc, &escape_fragment(&1, &2, vars, env))
-    {{:{}, [], [:fragment, [], merge_fragments(pieces, frags)]}, params_acc}
+    {frags, {params, acc, compile_merge?}} =
+      Enum.map_reduce(frags, {params, acc, true}, &escape_fragment(&1, &2, vars, env))
+
+    merged =
+      if compile_merge? do
+        merge_fragments(pieces, frags, [])
+      else
+        quote do: Ecto.Query.Builder.merge_fragments(unquote(pieces), unquote(frags), [])
+      end
+
+    {{:{}, [], [:fragment, [], merged]}, {params, acc}}
   end
 
   # subqueries
@@ -375,8 +384,8 @@ defmodule Ecto.Query.Builder do
 
     params =
       params
-      |> wrap_nil(escaped_left, Macro.to_string(right))
-      |> wrap_nil(escaped_right, Macro.to_string(left))
+      |> wrap_nil(escaped_left, right)
+      |> wrap_nil(escaped_right, left)
 
     {{:{}, [], [comp_op, [], [escaped_left, escaped_right]]}, {params, acc}}
   end
@@ -591,18 +600,20 @@ defmodule Ecto.Query.Builder do
   defp validate_json_field!(unsupported_field),
     do: error!("`#{Macro.to_string(unsupported_field)}` is not a valid json field")
 
-  defp wrap_nil(params, {:{}, _, [:^, _, [ix]]}, compare_str),
-    do: wrap_nil(params, length(params) - ix - 1, compare_str, [])
+  defp wrap_nil(params, {:{}, _, [:^, _, [ix]]}, to_compare),
+    do: wrap_nil(params, length(params) - ix - 1, to_compare, [])
 
-  defp wrap_nil(params, _other, _compare_str), do: params
+  defp wrap_nil(params, _other, _to_compare), do: params
 
-  defp wrap_nil([{val, type} | params], 0, compare_str, acc) do
-    val = quote do: Ecto.Query.Builder.not_nil!(unquote(val), unquote(compare_str))
+  defp wrap_nil([{val, type} | params], 0, to_compare, acc) do
+    val =
+      quote do: Ecto.Query.Builder.not_nil!(unquote(val), unquote(Macro.to_string(to_compare)))
+
     Enum.reverse(acc, [{val, type} | params])
   end
 
-  defp wrap_nil([pair | params], i, compare_str, acc) do
-    wrap_nil(params, i - 1, compare_str, [pair | acc])
+  defp wrap_nil([pair | params], i, to_compare, acc) do
+    wrap_nil(params, i - 1, to_compare, [pair | acc])
   end
 
   defp expand_and_split_fragment(query, env) do
@@ -636,7 +647,7 @@ defmodule Ecto.Query.Builder do
   def fragment_pieces(frag, args) do
     frag
     |> split_fragment("")
-    |> merge_fragments(args)
+    |> merge_fragments(args, [])
   end
 
   defp escape_window_description([], params_acc, _vars, _env),
@@ -758,11 +769,6 @@ defmodule Ecto.Query.Builder do
         env -> env
       end
 
-    IO.warn(
-      "`literal/1` is deprecated. Please use `identifier/1` instead.",
-      Macro.Env.stacktrace(env)
-    )
-
     escape_fragment({:identifier, meta, [expr]}, params_acc, vars, env)
   end
 
@@ -784,8 +790,7 @@ defmodule Ecto.Query.Builder do
     case expr do
       {:^, _, [expr]} ->
         checked = quote do: Ecto.Query.Builder.constant!(unquote(expr))
-        escaped = {:{}, [], [:constant, [], [checked]]}
-        {escaped, params_acc}
+        {checked, params_acc}
 
       _ ->
         error!(
@@ -794,31 +799,49 @@ defmodule Ecto.Query.Builder do
     end
   end
 
-  defp escape_fragment({:splice, _meta, [splice]}, params_acc, vars, env) do
-    case splice do
-      {:^, _, [value]} = expr ->
-        checked = quote do: Ecto.Query.Builder.splice!(unquote(value))
-        length = quote do: length(unquote(checked))
-        {expr, params_acc} = escape(expr, {:splice, :any}, params_acc, vars, env)
-        escaped = {:{}, [], [:splice, [], [expr, length]]}
-        {escaped, params_acc}
-
-      _ ->
-        error!(
-          "splice/1 in fragment expects an interpolated value, such as splice(^value), got `#{Macro.to_string(splice)}`"
-        )
-    end
+  defp escape_fragment({:splice, _meta, [{:^, _, [value]}]}, {params, acc, _}, _vars, _env) do
+    checked = quote do: Ecto.Query.Builder.splice!(unquote(value), length(unquote(params)))
+    param = {value, {:splice, :any}}
+    {{:splice, checked}, {[param | params], acc, false}}
   end
 
-  defp escape_fragment(expr, params_acc, vars, env) do
-    escape(expr, :any, params_acc, vars, env)
+  defp escape_fragment({:splice, _meta, [exprs]}, params_acc, vars, env) when is_list(exprs) do
+    {escaped, params_acc} =
+      Enum.map_reduce(exprs, params_acc, &escape_fragment(&1, &2, vars, env))
+
+    {{:splice, escaped}, params_acc}
   end
 
-  defp merge_fragments([h1 | t1], [h2 | t2]),
-    do: [{:raw, h1}, {:expr, h2} | merge_fragments(t1, t2)]
+  defp escape_fragment({:splice, _meta, [other]}, _params_acc, _vars, _env) do
+    error!(
+      "splice/1 in fragment expects a compile-time list or interpolated value, got `#{Macro.to_string(other)}`"
+    )
+  end
 
-  defp merge_fragments([h1], []),
-    do: [{:raw, h1}]
+  defp escape_fragment(expr, {params, acc, compile_merge?}, vars, env) do
+    {expr, {params, acc}} =
+      escape(expr, :any, {params, acc}, vars, env)
+
+    {expr, {params, acc, compile_merge?}}
+  end
+
+  def merge_fragments([raw_h | raw_t], [{:splice, exprs} | expr_t], []),
+    do: [{:raw, raw_h} | merge_fragments(raw_t, expr_t, exprs)]
+
+  def merge_fragments([raw_h | raw_t], [expr_h | expr_t], []),
+    do: [{:raw, raw_h}, {:expr, expr_h} | merge_fragments(raw_t, expr_t, [])]
+
+  def merge_fragments([raw_h], [], []),
+    do: [{:raw, raw_h}]
+
+  def merge_fragments(raw, expr, [{:splice, exprs} | splice_t]),
+    do: merge_fragments(raw, expr, exprs ++ splice_t)
+
+  def merge_fragments(raw, expr, [splice_h]),
+    do: [{:expr, splice_h} | merge_fragments(raw, expr, [])]
+
+  def merge_fragments(raw, expr, [splice_h | splice_t]),
+    do: [{:expr, splice_h}, {:raw, ","} | merge_fragments(raw, expr, splice_t)]
 
   for {agg, arity} <- @dynamic_aggregates do
     defp call_type(unquote(agg), unquote(arity)), do: {:any, :any}
@@ -879,8 +902,9 @@ defmodule Ecto.Query.Builder do
       do: {find_var!(var, vars), field}
 
   def validate_type!({:field, _, [{var, _, context}, field]}, vars, _env)
-    when is_atom(var) and is_atom(context) and (is_atom(field) or is_binary(field)),
-    do: {find_var!(var, vars), field}
+      when is_atom(var) and is_atom(context) and (is_atom(field) or is_binary(field)),
+      do: {find_var!(var, vars), field}
+
   def validate_type!({:field, _, [{var, _, context}, {:^, _, [field]}]}, vars, _env)
       when is_atom(var) and is_atom(context),
       do: {find_var!(var, vars), field}
@@ -956,15 +980,15 @@ defmodule Ecto.Query.Builder do
 
   """
   @spec escape_binding(Macro.t(), list, Macro.Env.t()) :: {Macro.t(), Keyword.t()}
-  def escape_binding(query, binding, _env) when is_list(binding) do
+  def escape_binding(query, binding, env) when is_list(binding) do
     vars = binding |> Enum.with_index() |> Enum.map(&escape_bind/1)
     assert_no_duplicate_binding!(vars)
 
     {positional_vars, named_vars} = Enum.split_while(vars, &(not named_bind?(&1)))
     assert_named_binds_in_tail!(named_vars, binding)
 
-    {query, positional_binds} = calculate_positional_binds(query, positional_vars)
-    {query, named_binds} = calculate_named_binds(query, named_vars)
+    {query, positional_binds} = calculate_positional_binds(query, positional_vars, env)
+    {query, named_binds} = calculate_named_binds(query, named_vars, env)
     {query, positional_binds ++ named_binds}
   end
 
@@ -997,18 +1021,20 @@ defmodule Ecto.Query.Builder do
     end
   end
 
-  defp calculate_positional_binds(query, vars) do
+  defp calculate_positional_binds(query, vars, env) do
     case Enum.split_while(vars, &(elem(&1, 1) != :...)) do
       {vars, []} ->
         vars = for {:pos, var, count} <- vars, do: {var, count}
         {query, vars}
 
       {vars, [_ | tail]} ->
+        var = Macro.unique_var(:query, env.module)
+
         query =
           quote do
-            query = Ecto.Queryable.to_query(unquote(query))
-            escape_count = Ecto.Query.Builder.count_binds(query)
-            query
+            unquote(var) = Ecto.Queryable.to_query(unquote(query))
+            escape_count = Ecto.Query.Builder.count_binds(unquote(var))
+            unquote(var)
           end
 
         tail =
@@ -1023,21 +1049,24 @@ defmodule Ecto.Query.Builder do
     end
   end
 
-  defp calculate_named_binds(query, []), do: {query, []}
+  defp calculate_named_binds(query, [], _env), do: {query, []}
 
-  defp calculate_named_binds(query, vars) do
+  defp calculate_named_binds(query, vars, env) do
+    var = Macro.unique_var(:query, env.module)
+
     assignments =
       for {:named, key, name} <- vars do
         quote do
-          unquote({key, [], __MODULE__}) = unquote(__MODULE__).count_alias!(query, unquote(name))
+          unquote({key, [], __MODULE__}) =
+            unquote(__MODULE__).count_alias!(unquote(var), unquote(name))
         end
       end
 
     query =
       quote do
-        query = Ecto.Queryable.to_query(unquote(query))
+        unquote(var) = Ecto.Queryable.to_query(unquote(query))
         unquote_splicing(assignments)
-        query
+        unquote(var)
       end
 
     pairs =
@@ -1155,9 +1184,8 @@ defmodule Ecto.Query.Builder do
     do:
       error!(
         "expected literal atom or string or interpolated value in #{used_ref}, got: " <>
-        "`#{Macro.to_string(other)}`"
+          "`#{Macro.to_string(other)}`"
       )
-
 
   @doc """
   Called by escaper at runtime to verify that value is an atom.
@@ -1178,7 +1206,7 @@ defmodule Ecto.Query.Builder do
     do: string
 
   def atom_or_string!(other, used_ref),
-    do: error!("expected atom or string in #{used_ref}, got: `#{inspect other}`")
+    do: error!("expected atom or string in #{used_ref}, got: `#{inspect(other)}`")
 
   @doc """
   Checks if the value of a late binding is an interpolation or
@@ -1317,9 +1345,9 @@ defmodule Ecto.Query.Builder do
   @doc """
   Called by escaper at runtime to verify splice in fragments.
   """
-  def splice!(value) do
+  def splice!(value, param_num) do
     if is_list(value) do
-      value
+      Enum.map(value, fn _ -> {:^, [], [param_num]} end)
     else
       raise ArgumentError,
             "splice(^value) expects `value` to be a list, got `#{inspect(value)}`"
@@ -1365,8 +1393,8 @@ defmodule Ecto.Query.Builder do
   end
 
   def quoted_type({:field, _, [{var, _, context}, field]}, vars)
-    when is_atom(var) and is_atom(context) and (is_atom(field) or is_binary(field)),
-    do: {find_var!(var, vars), field}
+      when is_atom(var) and is_atom(context) and (is_atom(field) or is_binary(field)),
+      do: {find_var!(var, vars), field}
 
   def quoted_type({:field, _, [{kind, _, [value]}, field]}, _vars)
       when kind in [:as, :parent_as] and (is_atom(field) or is_binary(field)) do
